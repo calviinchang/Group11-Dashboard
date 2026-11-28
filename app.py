@@ -1,4 +1,3 @@
-
 import ast
 import re
 import unicodedata
@@ -23,12 +22,12 @@ from dash import Dash, dcc, html, Input, Output, State, ctx, no_update
 # 3. The Recipe Lab:
 #    - Cooking Time vs. Ratings
 #    - Interactive Recipe Complexity Plates (NEW)
-#    - Rating Distribution (NEW)
+#    - Interactive Cooking-Time Explorer (NEW)
 #    - Ingredient Matrix Heatmap
 #
-# REQUIRED FILES
-# RAW_recipes.csv
-# RAW_interactions.csv
+# REQUIRED FOR DEPLOYMENT
+# cozy_food_cache_v5.pkl
+# Original RAW_recipes.csv and RAW_interactions.csv only needed to rebuild cache
 #
 # ============================================================
 
@@ -727,15 +726,6 @@ GROUP_BY_KEY = {
     for group in COMPLEXITY_GROUPS
 }
 
-RATING_LABELS = [
-    "≤ 3.0",
-    "3.0–3.5",
-    "3.5–4.0",
-    "4.0–4.5",
-    "4.5–5.0"
-]
-
-
 def complexity_subset(data, group_key):
 
     group = GROUP_BY_KEY[group_key]
@@ -908,6 +898,13 @@ app.layout = html.Div([
     dcc.Store(
         id="selected-complexity",
         data="everyday"
+    ),
+
+    # Selected cooking-time range in the interactive chart.
+    # None means the most common range for the current complexity group.
+    dcc.Store(
+        id="selected-time-bin",
+        data=None
     ),
 
     # --------------------------------------------------------
@@ -1585,9 +1582,8 @@ app.layout = html.Div([
                     ),
 
                     html.P(
-                        "🍽️ Click any plate below. "
-                        "Its rating distribution will "
-                        "update automatically.",
+                        "🍽️ Click a plate to explore its cooking times, "
+                        "then click a bar to discover matching recipes.",
                         style={
                             "color": OLIVE,
                             "fontWeight": "700",
@@ -1615,7 +1611,7 @@ app.layout = html.Div([
                     ),
 
                     html.H3(
-                        "📊 Rating Distribution",
+                        "⏱️ Can Complex Recipes Still Be Quick?",
                         style={
                             "fontSize": "24px",
                             "color": INK,
@@ -1625,16 +1621,16 @@ app.layout = html.Div([
                     ),
 
                     html.P(
-                        "How are recipes in the selected "
-                        "complexity group rated? "
-                        "Each recipe is counted once.",
+                        "See how long recipes take in your selected complexity "
+                        "group. Click a bar to discover real Food.com recipes "
+                        "in that time range.",
                         style={
                             "color": MUTED,
                             "fontSize": "15px"
                         }
                     ),
 
-                    # CHART 2: CHANGES ON PLATE CLICK
+                    # CHART 2: CLICKABLE COOKING-TIME DISTRIBUTION
                     dcc.Graph(
                         id="complexity-distribution",
                         config={
@@ -2391,31 +2387,59 @@ def draw_complexity_plates(
 
     return fig
 
+# ============================================================
+# 16. INTERACTIVE COMPLEXITY BREAKDOWN
+# ============================================================
 
-# ============================================================
-# 16. SECOND CHART: RATING DISTRIBUTION
-# ============================================================
+TIME_LABELS = [
+    "Under 30 min",
+    "30–59 min",
+    "60–89 min",
+    "90–119 min",
+    "120–240 min",
+]
+TIME_BINS = [0, 30, 60, 90, 120, 241]
+
+
+@app.callback(
+    Output("selected-time-bin", "data"),
+    Input("complexity-distribution", "clickData"),
+    Input("selected-complexity", "data"),
+    Input("theme", "value"),
+    Input("time", "value"),
+    Input("reviews", "value"),
+)
+def select_cooking_time_bin(click_data, selected, theme, minutes, min_reviews):
+    # A change of complexity group or shared filter resets the time-range
+    # selection. Never reuse a stale click from the previous chart.
+    if ctx.triggered_id != "complexity-distribution":
+        return None
+
+    try:
+        label = click_data["points"][0]["x"]
+        if label in TIME_LABELS:
+            return TIME_LABELS.index(label)
+    except (KeyError, IndexError, TypeError):
+        pass
+    return None
+
 
 @app.callback(
     Output("complexity-details", "children"),
     Output("complexity-distribution", "figure"),
     Output("complexity-insight", "children"),
-
     Input("selected-complexity", "data"),
     Input("theme", "value"),
     Input("time", "value"),
-    Input("reviews", "value")
+    Input("reviews", "value"),
+    Input("selected-time-bin", "data")
 )
 def update_complexity_details(
-    selected, theme, minutes, min_reviews
+    selected, theme, minutes, min_reviews, selected_time_bin
 ):
-
-    data = filter_data(
-        theme, minutes, min_reviews
-    )
+    data = filter_data(theme, minutes, min_reviews)
 
     if data.empty or selected not in GROUP_BY_KEY:
-
         return (
             html.Div(),
             empty_chart(),
@@ -2423,85 +2447,255 @@ def update_complexity_details(
         )
 
     summaries = complexity_summary(data)
-
     chosen = GROUP_BY_KEY[selected]
-
-    subset = complexity_subset(
-        data, selected
-    )
+    subset = complexity_subset(data, selected)
 
     if subset.empty:
-
         return (
             html.Div(),
             empty_chart("No recipes in this group."),
             "Choose another group."
         )
 
-    average = float(
-        subset["avg_rating"].mean()
-    )
-
+    average = float(subset["avg_rating"].mean())
     count = len(subset)
 
     # --------------------------------------------------------
-    # SELECTED GROUP KPI CARDS
+    # COMPARISON CARD HELPER
+    # --------------------------------------------------------
+
+    def metric_comparison(
+        label, value, baseline, color,
+        ratio, explanation, emphasize=False
+    ):
+        return html.Div([
+            html.Div(
+                label,
+                style={
+                    "fontSize": "12px",
+                    "color": MUTED,
+                    "fontWeight": "800",
+                    "letterSpacing": "0.4px"
+                }
+            ),
+
+            html.Div(
+                value,
+                style={
+                    "fontSize": "29px",
+                    "fontWeight": "800",
+                    "color": RUST if emphasize else INK,
+                    "margin": "8px 0 12px"
+                }
+            ),
+
+            html.Div(
+                html.Div(
+                    style={
+                        "width": (
+                            f"{min(max(float(ratio) * 100, 0), 100):.1f}%"
+                        ),
+                        "height": "100%",
+                        "borderRadius": "999px",
+                        "backgroundColor": color
+                    }
+                ),
+                style={
+                    "backgroundColor": LINE,
+                    "height": "8px",
+                    "borderRadius": "999px",
+                    "overflow": "hidden"
+                }
+            ),
+
+            html.P(
+                baseline,
+                style={
+                    "color": MUTED,
+                    "fontSize": "12px",
+                    "margin": "11px 0 5px"
+                }
+            ),
+
+            html.P(
+                explanation,
+                style={
+                    "color": INK,
+                    "fontSize": "13px",
+                    "lineHeight": "1.45",
+                    "margin": 0
+                }
+            )
+
+        ], style={
+            "backgroundColor": PAPER,
+            "padding": "19px",
+            "border": f"1px solid {LINE}",
+            "borderRadius": "15px",
+            "minWidth": 0
+        })
+
+    # --------------------------------------------------------
+    # CALCULATE SELECTED GROUP VS. OVERALL DATASET
+    # --------------------------------------------------------
+
+    selected_median_time = float(
+        subset["minutes"].median()
+    )
+
+    overall_median_time = float(
+        data["minutes"].median()
+    )
+
+    selected_avg_steps = float(
+        subset["n_steps"].mean()
+    )
+
+    overall_avg_steps = float(
+        data["n_steps"].mean()
+    )
+
+    overall_avg_rating = float(
+        data["avg_rating"].mean()
+    )
+
+    rating_delta = average - overall_avg_rating
+
+    selected_high_share = float(
+        (subset["avg_rating"] >= 4.5).mean() * 100
+    )
+
+    overall_high_share = float(
+        (data["avg_rating"] >= 4.5).mean() * 100
+    )
+
+    high_delta = selected_high_share - overall_high_share
+
+    def compare_text(delta, unit, decimals=1):
+        return (
+            f"{delta:+.{decimals}f} {unit} "
+            f"vs. all matching recipes"
+        )
+
+    time_scale = max(
+        1.0,
+        float(data["minutes"].quantile(0.95))
+    )
+
+    steps_scale = max(
+        1.0,
+        float(data["n_steps"].quantile(0.95))
+    )
+
+    # --------------------------------------------------------
+    # NEW: WHAT DOES COMPLEXITY ACTUALLY CHANGE?
     # --------------------------------------------------------
 
     details = html.Div([
 
         html.Div([
 
-            html.Div(
-                "SELECTED COMPLEXITY LEVEL",
-                style={
-                    "color": MUTED,
-                    "fontSize": "12px",
-                    "fontWeight": "800"
-                }
-            ),
-
             html.H3(
-                f"{chosen['emoji']} {chosen['name']}",
+                "🔎 What Does Complexity Actually Change?",
                 style={
+                    "fontSize": "23px",
                     "color": INK,
-                    "fontSize": "26px",
-                    "margin": "8px 0"
+                    "margin": "0 0 8px"
                 }
             ),
 
             html.P(
-                chosen["range"],
+                f"Exploring {chosen['emoji']} "
+                f"{chosen['name']} "
+                f"({chosen['range']}) "
+                f"· {count:,} matching recipes",
                 style={
                     "color": MUTED,
-                    "margin": "0"
+                    "fontSize": "14px",
+                    "margin": 0
                 }
             )
 
-        ]),
+        ], style={
+            "marginBottom": "19px"
+        }),
 
-        html.Div(
-            [
-                metric_card(
-                    "⭐ Average Recipe Rating",
-                    f"{average:.2f}/5"
+        html.Div([
+
+            # CARD 1: COOKING TIME
+
+            metric_comparison(
+                "⏱️ MEDIAN COOKING TIME",
+                f"{selected_median_time:.0f} min",
+                (
+                    f"Overall median: "
+                    f"{overall_median_time:.0f} min"
                 ),
-
-                metric_card(
-                    "📖 Recipes in Group",
-                    f"{count:,}"
+                RUST,
+                selected_median_time / time_scale,
+                compare_text(
+                    selected_median_time - overall_median_time,
+                    "minutes",
+                    0
                 )
-            ],
+            ),
 
-            style={
-                "display": "grid",
-                "gridTemplateColumns": (
-                    "repeat(auto-fit, minmax(180px, 1fr))"
+            # CARD 2: PREPARATION STEPS
+
+            metric_comparison(
+                "📋 AVERAGE PREPARATION STEPS",
+                f"{selected_avg_steps:.1f}",
+                (
+                    f"Overall average: "
+                    f"{overall_avg_steps:.1f} steps"
                 ),
-                "gap": "18px",
-                "marginTop": "20px"
-            }
-        )
+                OLIVE,
+                selected_avg_steps / steps_scale,
+                compare_text(
+                    selected_avg_steps - overall_avg_steps,
+                    "steps"
+                )
+            ),
+
+            # CARD 3: RATING DIFFERENCE
+
+            metric_comparison(
+                "⭐ RATING VS. OVERALL",
+                f"{rating_delta:+.2f} points",
+                (
+                    f"Selected: {average:.2f}/5 "
+                    f"· Overall: {overall_avg_rating:.2f}/5"
+                ),
+                HONEY,
+                average / 5,
+                "Difference in recipe-level mean ratings",
+                emphasize=True
+            ),
+
+            # CARD 4: HIGHLY RATED RECIPES
+
+            metric_comparison(
+                "🌟 RECIPES RATED 4.5+",
+                f"{selected_high_share:.1f}%",
+                (
+                    f"Overall share: "
+                    f"{overall_high_share:.1f}%"
+                ),
+                SAGE,
+                selected_high_share / 100,
+                compare_text(
+                    high_delta,
+                    "percentage points"
+                )
+            )
+
+        ], style={
+            "display": "grid",
+            "gridTemplateColumns": (
+                "repeat(auto-fit, minmax(205px, 1fr))"
+            ),
+            "gap": "15px"
+        })
 
     ], style={
         "backgroundColor": CREAM,
@@ -2510,153 +2704,134 @@ def update_complexity_details(
     })
 
     # --------------------------------------------------------
-    # DISTRIBUTION OF RECIPE-LEVEL AVERAGE RATINGS
+    # COOKING-TIME DISTRIBUTION: INTERACTIVE BAR CHART
     # --------------------------------------------------------
 
-    rating_bins = [
-        0, 3, 3.5, 4, 4.5, 5.000001
+    time_counts, _ = np.histogram(subset["minutes"], bins=TIME_BINS)
+    time_percentages = time_counts / count * 100
+
+    # Select the most common time category by default, or the user's
+    # clicked category if it is still valid for this group.
+    default_bin = int(np.argmax(time_counts))
+    if isinstance(selected_time_bin, int) and 0 <= selected_time_bin < len(TIME_LABELS):
+        active_bin = selected_time_bin
+    else:
+        active_bin = default_bin
+
+    bar_colors = [
+        RUST if index == active_bin else SAGE
+        for index in range(len(TIME_LABELS))
     ]
 
-    counts, _ = np.histogram(
-        subset["avg_rating"].clip(0, 5),
-        bins=rating_bins
-    )
-
-    percentages = (
-        counts / count * 100
-    )
-
     fig = go.Figure()
-
     fig.add_trace(
         go.Bar(
-            x=RATING_LABELS,
-            y=percentages,
-
+            x=TIME_LABELS,
+            y=time_percentages,
             marker=dict(
-                color=[
-                    "#DFC08A",
-                    HONEY,
-                    SAGE,
-                    OLIVE,
-                    RUST
-                ],
-                line=dict(
-                    color=WHITE,
-                    width=1.5
-                )
+                color=bar_colors,
+                line=dict(color=WHITE, width=2)
             ),
-
-            text=[
-                f"{value:.1f}%"
-                for value in percentages
-            ],
-
+            text=[f"{value:.1f}%" for value in time_percentages],
             textposition="outside",
             cliponaxis=False,
-
-            customdata=counts,
-
+            customdata=time_counts,
             hovertemplate=(
-                "<b>Average Rating: %{x}</b><br>"
-                "Share of recipes: %{y:.1f}%<br>"
-                "Number of recipes: %{customdata:,}"
-                "<extra></extra>"
-            )
+                "<b>%{x}</b><br>"
+                "%{y:.1f}% of recipes<br>"
+                "%{customdata:,} recipes"
+                "<extra>Click to explore</extra>"
+            ),
         )
     )
-
     style_chart(fig, height=430)
-
     fig.update_layout(
-        margin=dict(
-            l=70,
-            r=45,
-            t=40,
-            b=85
-        ),
-        bargap=0.28,
-        showlegend=False
+        bargap=0.27,
+        showlegend=False,
+        clickmode="event",
+        dragmode=False,
+        margin=dict(l=75, r=45, t=35, b=100),
     )
-
+    fig.update_xaxes(title="Cooking Time", fixedrange=True)
     fig.update_yaxes(
         title="Share of Recipes",
         ticksuffix="%",
-        range=[
-            0,
-            max(15, float(max(percentages)) * 1.25)
-        ]
-    )
-
-    fig.update_xaxes(
-        title="Average Recipe Rating"
+        range=[0, max(15, float(max(time_percentages)) * 1.25)],
+        fixedrange=True,
     )
 
     # --------------------------------------------------------
-    # AUTOMATIC INSIGHT
+    # REAL RECIPES MATCHING THE SELECTED COMPLEXITY + TIME
     # --------------------------------------------------------
 
-    valid_groups = [
-        group
-        for group in summaries
-        if group["rating"] is not None
-    ]
-
-    highest = max(
-        valid_groups,
-        key=lambda group: group["rating"]
+    lower = TIME_BINS[active_bin]
+    upper = TIME_BINS[active_bin + 1]
+    matching = subset[
+        (subset["minutes"] >= lower) & (subset["minutes"] < upper)
+    ].copy()
+    matching_count = len(matching)
+    matching = matching.sort_values(
+        ["review_count", "avg_rating"], ascending=[False, False]
     )
+    featured = matching.head(3)
 
-    lowest = min(
-        valid_groups,
-        key=lambda group: group["rating"]
-    )
-
-    gap = (
-        highest["rating"] - lowest["rating"]
-    )
-
-    selected_share = count / len(data) * 100
-
-    insight = html.Div([
-
-        html.H4(
-            "💡 What Does the Data Tell Us?",
+    if featured.empty:
+        recipe_display = html.P(
+            "No recipes in this time range. Try another bar.",
+            style={"color": MUTED, "padding": "12px 0"},
+        )
+    else:
+        recipe_display = html.Div(
+            [recipe_card(row, compact=True) for row in featured.itertuples()],
             style={
-                "fontSize": "19px",
-                "color": INK,
-                "marginTop": "0"
-            }
-        ),
-
-        html.P(
-            f"Among the displayed complexity groups, "
-            f"{highest['name']} recipes "
-            f"({highest['range']}) have the highest "
-            f"average rating at "
-            f"{highest['rating']:.2f}/5."
-        ),
-
-        html.P(
-            f"The difference between the highest- "
-            f"and lowest-rated groups is "
-            f"{gap:.2f} rating points."
-        ),
-
-        html.P(
-            f"Your selected group, {chosen['name']}, "
-            f"contains {count:,} recipes, representing "
-            f"{selected_share:.1f}% of the currently "
-            f"filtered sample."
-        ),
-
-        html.P(
-            "These are descriptive differences in "
-            "recipe-level average ratings, not evidence "
-            "that adding ingredients causes better ratings.",
-            style={"color": MUTED}
+                "display": "grid",
+                "gridTemplateColumns": "repeat(auto-fit, minmax(250px, 1fr))",
+                "gap": "18px",
+                "marginTop": "20px",
+            },
         )
 
+    insight = html.Div([
+        html.Div(
+            "🍽️ YOUR RECIPE EXPLORATION",
+            style={
+                "color": RUST,
+                "fontSize": "12px",
+                "fontWeight": "800",
+                "letterSpacing": "1px",
+                "marginBottom": "10px",
+            },
+        ),
+        html.H3(
+            f"{chosen['emoji']} {chosen['name']} · {TIME_LABELS[active_bin]}",
+            style={"fontSize": "24px", "color": INK, "margin": "0 0 12px"},
+        ),
+        html.P(
+            [
+                html.Strong(f"{time_percentages[active_bin]:.1f}%"),
+                (
+                    f" of recipes in this complexity group fall within "
+                    f"this cooking-time range ({matching_count:,} recipes)."
+                ),
+            ],
+            style={"color": INK, "fontSize": "16px", "lineHeight": "1.7"},
+        ),
+        html.P(
+            "Here are three real Food.com recipes in this category, "
+            "prioritized by their number of reviews and average rating.",
+            style={"color": MUTED, "fontSize": "14px"},
+        ),
+        recipe_display,
+        html.P(
+            "Click a different time bar or a different complexity plate "
+            "to discover more recipes.",
+            style={
+                "color": OLIVE,
+                "fontWeight": "700",
+                "fontSize": "13px",
+                "marginTop": "20px",
+            },
+        ),
     ])
 
     return details, fig, insight
